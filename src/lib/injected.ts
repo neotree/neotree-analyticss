@@ -98,6 +98,53 @@ export function buildInjectedScript(params: { landingPathname: string; supersetO
           return url;
         };
         var preparingExport = null;
+        // Superset renders charts lazily and draws the screenshot from the DOM, so charts that were
+        // never scrolled into view are captured empty (blank PDF pages). Scroll the whole dashboard
+        // once and wait for the loading spinners to clear before the capture starts.
+        var ntLastWarm = 0;
+        var ntSleep = function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); };
+        var ntScroller = function () {
+          var start = document.querySelector('[data-test="dashboard-content-wrapper"], .dashboard');
+          for (var node = start; node && node !== document.body; node = node.parentElement) {
+            var overflow = getComputedStyle(node).overflowY;
+            if ((overflow === 'auto' || overflow === 'scroll') && node.scrollHeight > node.clientHeight + 8) return node;
+          }
+          return document.scrollingElement || document.documentElement;
+        };
+        var ntBusyCharts = function () {
+          return document.querySelectorAll('[data-test="loading-indicator"], .loading, .ant-spin-spinning, .loading-spinner').length;
+        };
+        var ntWarmDashboard = async function () {
+          if (Date.now() - ntLastWarm < 60000) return;
+          try {
+            var scroller = ntScroller();
+            var originalTop = scroller.scrollTop;
+            var step = Math.max(200, Math.floor((scroller.clientHeight || window.innerHeight) * 0.8));
+            var deadline = Date.now() + 30000;
+            for (var y = 0; y <= scroller.scrollHeight && Date.now() < deadline; y += step) {
+              scroller.scrollTop = y;
+              await ntSleep(250);
+            }
+            while (ntBusyCharts() > 0 && Date.now() < deadline) await ntSleep(300);
+            scroller.scrollTop = originalTop;
+            await ntSleep(400);
+            ntLastWarm = Date.now();
+          } catch (e) { /* Fall back to exporting without the warm-up. */ }
+        };
+        // Browsers silently return blank canvases above ~16k px per side. On a 2-3x phone screen a long
+        // dashboard crosses that, so capture at 1x when needed and restore the real ratio afterwards.
+        var ntLimitCaptureScale = function () {
+          try {
+            var ratio = window.devicePixelRatio || 1;
+            var tallest = Math.max(document.documentElement.scrollHeight, (ntScroller() || {}).scrollHeight || 0);
+            if (ratio <= 1 || tallest * ratio <= 15000) return;
+            var original = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio');
+            Object.defineProperty(window, 'devicePixelRatio', { configurable: true, get: function () { return 1; } });
+            setTimeout(function () {
+              if (original) Object.defineProperty(window, 'devicePixelRatio', original); else delete window.devicePixelRatio;
+            }, 90000);
+          } catch (e) { /* Keep the native ratio. */ }
+        };
         var originalRevoke = window.URL.revokeObjectURL.bind(window.URL);
         window.URL.revokeObjectURL = function (url) {
           if (activeBlobUrls[url]) deferredRevokes[url] = true;
@@ -252,16 +299,31 @@ export function buildInjectedScript(params: { landingPathname: string; supersetO
           if (!item) return;
           var label = ntLabel(item);
           if (NT_LABELS.pdf.test(label) && /(^|\\/)superset\\/dashboard\\//.test(location.pathname)) {
-            var options = document.querySelectorAll('[role="menuitem"], .ant-dropdown-menu-item');
-            for (var p = 0; p < options.length; p++) {
-              if (!NT_LABELS.image.test(ntLabel(options[p]))) continue;
+            var findImageOption = function () {
+              var items = document.querySelectorAll('[role="menuitem"], .ant-dropdown-menu-item');
+              for (var p = 0; p < items.length; p++) if (NT_LABELS.image.test(ntLabel(items[p]))) return items[p];
+              return null;
+            };
+            if (findImageOption()) {
               event.preventDefault();
               event.stopImmediatePropagation();
               pendingPdfId = 'export_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
               pdfWaitCancelled = false;
               pendingPdf = true;
               exportPost({ type: 'export-prepare', id: pendingPdfId, name: 'Preparing dashboard PDF' });
-              options[p].click();
+              var startedId = pendingPdfId;
+              ntWarmDashboard().then(function () {
+                if (pdfWaitCancelled || pendingPdfId !== startedId) return;
+                var option = findImageOption();
+                if (!option) {
+                  pendingPdf = false;
+                  pendingPdfId = null;
+                  exportPost({ type: 'export-abort', id: startedId, name: 'Dashboard PDF', error: 'Dashboard menu closed while preparing. Please try again.' });
+                  return;
+                }
+                ntLimitCaptureScale();
+                option.click();
+              });
               return;
             }
           }

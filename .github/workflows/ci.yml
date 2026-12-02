@@ -48,13 +48,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: gradle
       - run: npm ci
       - name: Generate the Android project
         run: npx expo prebuild --platform android --no-install
         env:
           CI: 1
           NEOTREE_COUNTRIES_FILE: config/countries.example.json
+      # The android/ project is generated, so there are no Gradle files to key a cache on; a restored
+      # partial cache previously made Maven artifacts look missing. Resolve fresh, and retry once
+      # because Maven Central / the Gradle plugin portal occasionally fail to serve artifacts.
       - name: Compile the downloads / session module
         working-directory: android
-        run: ./gradlew :neotree-downloads:compileReleaseKotlin --console=plain
+        run: |
+          ./gradlew :neotree-downloads:compileReleaseKotlin --console=plain --refresh-dependencies \
+            || { echo "Retrying after a dependency resolution failure"; sleep 20; \
+                 ./gradlew :neotree-downloads:compileReleaseKotlin --console=plain --refresh-dependencies; }
